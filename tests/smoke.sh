@@ -107,4 +107,8 @@ r = cm.stop_report(cm.Stop("x", fix="运行 clipmind.py setup", ask="?"))
 assert r["fix"] == "运行 clipmind.py setup" and r["ask_user"] == "?" and r["explain"] == "x"
 cm.PROG = "act.py"; assert cm.hint("运行 clipmind.py setup") == "运行 act.py setup"
 PY
+# the newest CHANGELOG section is the version the code reports (it becomes the GitHub Release)
+v=$(grep -m1 -oE '^## [0-9]+\.[0-9]+\.[0-9]+' "$here/CHANGELOG.md" | cut -c4-)
+grep -q "^VERSION = \"$v\"" "$here/skills/clipmind/scripts/clipmind.py"
+grep -q "^version = \"$v\"" "$here/pyproject.toml"
 echo "smoke test passed"
