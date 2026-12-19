@@ -13,7 +13,7 @@ import argparse, csv, datetime, hashlib, io, json, math, os, re, shutil, subproc
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SCHEMA = "clipmind/v1"
 DATA = ".clipmind"
 LEGACY_DATA = (".reelcrew",)          # older libraries keep working in place
@@ -25,7 +25,11 @@ USAGE = ["hook", "pain", "demo", "proof", "scene", "cta"]
 REQUIRED = ["shot_title", "description", "product", "scene", "action", "shot_type",
             "selling_points", "script_usage", "hook_score", "risk_status"]
 BANNED_WORDS = ["可能", "无法确认", "maybe", "possibly"]
-DEFAULT_CONFIG = {"max_uses": 3, "split_max_seconds": 600, "split_max_shots": 60, "split_threshold": 0.32}
+DEFAULT_CONFIG = {"max_uses": 3, "split_max_seconds": 600, "split_max_shots": 60, "split_threshold": 0.32,
+                  "shots_dir": "镜头库", "export_clips": True, "organize_by": "{product}/{usage}"}
+USAGE_NAMES = {"hook": "开头", "pain": "痛点", "demo": "演示", "proof": "证明", "scene": "场景", "cta": "行动号召"}
+UNTAGGED_DIR = "_待打标"
+UNUSABLE_DIR = "_不可用"
 
 
 class Stop(Exception):
@@ -263,6 +267,9 @@ def cmd_doctor(a):
                       shots_total=len(idx["shots"]),
                       shots_untagged=sum(1 for s in shots if s["status"] == "待打标"),
                       shots_tagged=sum(1 for s in shots if s["status"] == "已打标"),
+                      shots_dir=str(root / config_of(root)["shots_dir"]),
+                      shot_files_missing=sum(1 for s in shots if config_of(root)["export_clips"]
+                                             and not (s.get("file") and (root / s["file"]).is_file())),
                       locked=(data_dir(root) / "write.lock").exists())
         if missing:
             checks["missing_examples"] = missing[:5]
@@ -281,10 +288,11 @@ def cmd_doctor(a):
 
 def walk_videos(root):
     rendered = set(ledger_of(root).get("renders", []))
+    shots_dir = config_of(root)["shots_dir"]
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root)
-        if any(x.startswith(".") for x in rel.parts):
-            continue
+        if any(x.startswith(".") for x in rel.parts) or rel.parts[0] == shots_dir:
+            continue  # 隐藏文件夹和 ClipMind 自己导出的镜头库都不是原片
         if p.is_file() and p.suffix.lower() in VIDEO_EXT:
             if (p.parent / "request.json").exists() or str(p.resolve()) in rendered:
                 continue  # AI 镜头的需求文件夹、用素材剪出来的成片，都不是原始素材
@@ -335,6 +343,90 @@ def relink(root, moved):
         save(data_dir(root) / "index.json", idx)
 
 
+# ---------- shot files: every shot exported and filed by its tags ----------
+
+def safe_name(text, limit=40):
+    text = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", str(text)).strip().strip(".")
+    return re.sub(r"\s+", " ", text)[:limit].strip() or "未命名"
+
+
+def shot_folder(s, cfg):
+    """Where a shot's clip file belongs: _待打标 until tagged, then e.g. 产品/用途."""
+    t = s.get("tags")
+    if s["status"] != "已打标" or not t:
+        return UNTAGGED_DIR
+    if t.get("risk_status") == "画面不可用":
+        return UNUSABLE_DIR
+    usage = (t.get("script_usage") or ["未分类"])[0]
+    fields = {"product": t.get("product") or "未识别", "usage": USAGE_NAMES.get(usage, usage),
+              "scene": t.get("scene") or "未分类", "shot_type": t.get("shot_type") or "未分类",
+              "risk": t.get("risk_status") or "未分类", "source_folder": str(Path(s["source"]).parent) or "根目录",
+              "month": str(s.get("created", ""))[:7] or "未知"}
+    try:
+        rule = cfg["organize_by"].format(**fields)
+    except (KeyError, IndexError, ValueError):
+        raise Stop(f"config.json 里 organize_by 写错了：{cfg['organize_by']}。可用 {{product}} {{usage}} {{scene}} "
+                   "{shot_type} {risk} {source_folder} {month}，用 / 分层")
+    return "/".join(safe_name(x) for x in rule.split("/") if x.strip()) or "未分类"
+
+
+def shot_file_target(root, s, cfg):
+    title = (s.get("tags") or {}).get("shot_title", "")
+    name = f"{s['id']}_{safe_name(title)}.mp4" if title else f"{s['id']}.mp4"
+    return f"{cfg['shots_dir']}/{shot_folder(s, cfg)}/{name}"
+
+
+def file_shots(root, idx, ids, cfg):
+    """Make sure each shot has its clip file in the right folder: cut it if missing, move it if its tags changed.
+    Mutates idx (caller saves). Returns counts."""
+    made = moved = failed = 0
+    for sid in ids:
+        s = idx["shots"][sid]
+        want = shot_file_target(root, s, cfg)
+        have = s.get("file")
+        if have == want and (root / want).is_file():
+            continue
+        dst = root / want
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if have and (root / have).is_file():
+                os.replace(root / have, dst)
+                moved += 1
+                try:
+                    (root / have).parent.rmdir()  # 空文件夹顺手删掉
+                except OSError:
+                    pass
+            else:
+                src = root / s["source"]
+                if not src.is_file():
+                    failed += 1
+                    continue
+                cut_clip(src, s["start"], s["end"], dst)
+                made += 1
+            s["file"] = want
+        except (OSError, subprocess.SubprocessError):
+            failed += 1
+    return {"cut": made, "moved": moved, "failed": failed}
+
+
+def cmd_organize(a):
+    """(Re)build the shot-file folders from the index: cut missing files, move files whose tags changed."""
+    need_ffmpeg()
+    root = library_root(a.library)
+    cfg = config_of(root)
+    with Lock(root):
+        idx = index_of(root)
+        r = file_shots(root, idx, list(idx["shots"]), cfg)
+        save(data_dir(root) / "index.json", idx)
+    folders = {}
+    for s in idx["shots"].values():
+        if s.get("file"):
+            k = str(Path(s["file"]).parent.relative_to(cfg["shots_dir"]))
+            folders[k] = folders.get(k, 0) + 1
+    return dict(ok=r["failed"] == 0, shots_dir=str(root / cfg["shots_dir"]), rule=cfg["organize_by"],
+                folders=dict(sorted(folders.items())), **r)
+
+
 def cmd_scan(a):
     root = library_root(a.library)
     new, moved, dup = discover(root, index_of(root))
@@ -380,6 +472,8 @@ def split_one(root, rel, cfg, threshold, force=False):
             idx["shots"][s["id"]] = s
         idx["sources"][rel] = {"size": before[0], "sha256": digest, "seconds": round(length, 2),
                                "shots": len(shots), "split_at": now()}
+        if cfg["export_clips"]:
+            file_shots(root, idx, [s["id"] for s in shots], cfg)
         save(data_dir(root) / "index.json", idx)
     return {"path": rel, "shots": len(shots)}
 
@@ -408,6 +502,30 @@ def cmd_split(a):
     left = max(0, len(targets) - a.max_files)
     return {"ok": all("error" not in r for r in report), "results": report + skipped,
             "remaining": left, "next": "还有没拆完的，再运行一次" if left else "运行 pending 查看待打标镜头"}
+
+
+def cmd_auto(a):
+    """One command for a schedule or a 'just handle it': find new footage, split all of it, file every shot.
+    Tagging needs eyes, so it reports how many shots wait for an AI to tag them."""
+    need_ffmpeg()
+    root = library_root(a.library)
+    cfg = config_of(root)
+    new, moved, dup = discover(root, index_of(root))
+    relink(root, moved)
+    results = []
+    for n in new:
+        try:
+            results.append(split_one(root, n["path"], cfg, cfg["split_threshold"]))
+        except (Stop, subprocess.SubprocessError) as e:
+            results.append({"path": n["path"], "error": str(e)})
+    org = cmd_organize(a) if cfg["export_clips"] else None
+    idx = index_of(root)
+    pending = sum(1 for s in idx["shots"].values() if s["status"] == "待打标")
+    return {"ok": all("error" not in r for r in results), "new_split": sum(1 for r in results if "shots" in r),
+            "shots_added": sum(r.get("shots", 0) for r in results), "moved_relinked": len(moved),
+            "duplicates_skipped": len(dup), "errors": [r for r in results if "error" in r],
+            "filed": org and {k: org[k] for k in ("cut", "moved", "failed")}, "pending_tag": pending,
+            "next": "有镜头等打标：让 AI 用 clipmind-tag 打完，打完会自动归类" if pending else "都处理完了"}
 
 
 def cmd_pending(a):
@@ -478,8 +596,10 @@ def cmd_tag(a):
             s["status"] = "已打标"
             s["tagged_at"] = now()
             s["tagged_by"] = a.by
+        cfg = config_of(root)
+        filed = file_shots(root, idx, [t["id"] for t in ok], cfg) if cfg["export_clips"] and shutil.which("ffmpeg") else None
         save(data_dir(root) / "index.json", idx)
-    return {"ok": not problems, "written": len(ok), "problems": problems}
+    return {"ok": not problems, "written": len(ok), "problems": problems, "filed": filed}
 
 
 def uses_of(root):
@@ -532,7 +652,8 @@ def search(root, query, product=None, usage=None, include_review=False, include_
                      "usage": t["script_usage"], "seconds": round(s["end"] - s["start"], 2),
                      "source": s["source"], "start": s["start"], "end": s["end"],
                      "ai_generated": bool(t.get("ai_generated")), "used": n, "left": max(0, cap - n),
-                     "risk": t["risk_status"], "sheet": str(root / s["sheet"])})
+                     "risk": t["risk_status"], "sheet": str(root / s["sheet"]),
+                     "file": str(root / s["file"]) if s.get("file") else None})
     hits.sort(key=lambda h: (-h["score"], h["used"]))
     return hits
 
@@ -550,7 +671,8 @@ def cmd_show(a):
         raise Stop("没有这个镜头 id")
     return dict(s, used=uses_of(root).get(a.id, 0), max_uses=config_of(root)["max_uses"],
                 source_abs=str(root / s["source"]), sheet_abs=str(root / s["sheet"]),
-                source_exists=(root / s["source"]).is_file())
+                source_exists=(root / s["source"]).is_file(),
+                file_abs=str(root / s["file"]) if s.get("file") else None)
 
 
 # ---------- script match ----------
@@ -712,10 +834,13 @@ def cmd_pack(a):
                     added.add(name)
             else:
                 name = f"clips/{sid}.mp4"
-                tmp = Path(td) / f"{sid}.mp4"
-                cut_clip(src, s["start"], s["end"], tmp)
-                z.write(tmp, name)
-                tmp.unlink()
+                if s.get("file") and (root / s["file"]).is_file():
+                    z.write(root / s["file"], name)
+                else:
+                    tmp = Path(td) / f"{sid}.mp4"
+                    cut_clip(src, s["start"], s["end"], tmp)
+                    z.write(tmp, name)
+                    tmp.unlink()
             rows.append([sid, t.get("shot_title", ""), t.get("product", ""), s["source"], s["start"], s["end"], name])
         buf = io.StringIO()
         csv.writer(buf).writerows([["shot_id", "title", "product", "source", "start", "end", "file"]] + rows)
@@ -737,6 +862,8 @@ MCP_TOOLS = {
     "split_new": (_s("把所有新视频按画面变化切成镜头，生成预览图，等待打标。",
                      max_files={"type": "integer", "description": "一次最多拆几个文件，默认 20"}),
                   lambda x: ["split", "--all-new", "--max-files", str(x.get("max_files", 20))]),
+    "auto_process": (_s("一键处理：找新原片、拆镜头、导出镜头文件并按标签归类，返回待打标数量。"), lambda x: ["auto"]),
+    "organize_shots": (_s("按当前标签把镜头文件归到分类文件夹（补缺、挪位）。"), lambda x: ["organize"]),
     "pending_shots": (_s("列出待打标的镜头和预览图路径。", limit={"type": "integer"}),
                       lambda x: ["pending", "--limit", str(x.get("limit", 20))]),
     "submit_tags": (_s("提交镜头标签（格式见 tag-schema）。整批校验，有错不写入。",
@@ -857,6 +984,8 @@ def parser():
     s = sub.add_parser("split", help="按画面变化拆镜头"); s.add_argument("paths", nargs="*")
     s.add_argument("--all-new", action="store_true"); s.add_argument("--threshold", type=float)
     s.add_argument("--max-files", type=int, default=20); s.add_argument("--force", action="store_true", help="内容重复也拆")
+    sub.add_parser("auto", help="一条命令：找新原片 → 拆镜头 → 导出并归类镜头文件")
+    sub.add_parser("organize", help="按标签把镜头文件归到分类文件夹（补缺、挪位）")
     s = sub.add_parser("pending", help="待打标镜头"); s.add_argument("--limit", type=int, default=30)
     s = sub.add_parser("tag", help="提交标签"); s.add_argument("--file", required=True); s.add_argument("--by", default="ai")
     s.add_argument("--partial", action="store_true")
