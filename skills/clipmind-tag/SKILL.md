@@ -8,7 +8,7 @@ description: ClipMind 打标。逐个查看待打标镜头的预览图，按统�
 
 ## 步骤
 1. 读 `<素材文件夹>/.clipmind/products.md`，记住每个产品的识别特征和容易混淆的东西。
-2. `python3 clipmind.py pending --limit 20`，逐张打开 `sheet` 图片（左中右 = 镜头开头、中间、结尾）。
+2. `python3 clipmind.py pending --limit 20`，逐张打开 `sheet` 图片：短镜头 3 帧（左中右 = 开头、中间、结尾），长镜头 6 帧（两行，按时间从左到右、从上到下）。每一帧都要看，产品可能只在其中几帧出现。
 3. 每个镜头单独看、单独写，不要把相邻镜头混在一起。结果写成一个 JSON 数组文件。
 4. `python3 clipmind.py tag --file tags.json --by <你的名字或模型名>`。有问题整批不写入，按提示改好再提交；`--partial` 只写通过的。
 5. 写入后镜头文件会自动从「镜头库/_待打标」挪到分类文件夹（默认 产品/用途）。

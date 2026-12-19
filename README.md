@@ -1,17 +1,20 @@
-# ClipMind
+# ClipMind｜智能素材库
 
-**一小时的原片，自动变成分好类、能直接用的镜头。**
-Turn hours of raw footage into sorted, ready-to-use shots.
+**让拍过的每一段素材，都能被找到、用起来。**
+Every shot you've ever filmed, findable and reusable.
 
-拍一次素材动辄几十分钟，真正能用的镜头没几个。剪辑师最耗时间的往往不是剪，而是一遍遍拖进度条找镜头，或者手工把原片拆开、分类。ClipMind 就解决这件事：
+ClipMind 将原片入库、镜头拆分、标签管理、素材检索与预览打包整合在一起，让团队告别反复翻找文件的低效工作。
+
+剪辑人员可以按产品、场景、动作、拍摄设备等条件快速筛选，也可以直接输入脚本或画面描述，找到匹配的候选镜头，确认后打包所需片段或完整原片。每个镜头都能追溯原始文件、来源区间和使用记录，方便团队管理与复用。
+
+同时，团队还能看清哪些画面已经拍过、哪些素材仍然缺失，让拍摄更有方向，让素材不再只是一次性消耗品，而是可以持续积累、反复利用的内容资产。
 
 ```text
-原片丢进文件夹 → 自动拆成镜头 → 看画面打标签 → 按 产品/用途 归进文件夹 → 一句话找 / 按脚本配
+原片丢进文件夹 → 自动拆成镜头 → 看画面打标签 → 按分类归进「镜头库」 → 筛选 / 描述找 / 按脚本配 → 打包
 ```
 
-**给剪辑师**：打开「镜头库」文件夹，镜头已经按产品和用途（开头、痛点、演示、证明、场景……）分好，能不能用也标好了，直接拖进剪映、Premiere、Final Cut。
-
-**给 AI 剪辑**：同一份镜头和标签，AI 助手可以按一句话或一段脚本挑镜头、列出缺什么要补拍，再接自动剪辑（比如 [ReelCrew](https://github.com/deanysw/reelcrew)）。
+**给剪辑师**：打开「镜头库」文件夹，镜头已经按产品和用途分好，能不能用也标好了，直接拖进剪映、Premiere、Final Cut。
+**给 AI**：同一份镜头和标签，AI 助手可以按一句话或一段脚本挑镜头、列出缺口，再接自动剪辑（比如 [ReelCrew](https://github.com/deanysw/reelcrew)）。
 
 - **任何文件夹都行**：本机、移动硬盘、NAS、网盘同步目录。
 - **原片一律不动**：只读原片，拆出来的镜头另存一份，所有记录都在这个文件夹里的 `.clipmind/`。
@@ -20,8 +23,6 @@ Turn hours of raw footage into sorted, ready-to-use shots.
 - **分类规则可以改**：按产品/用途、按场景、按拍摄月份都行，改完一条命令重新归类。
 - **只要 Python 3 和 FFmpeg**，FFmpeg 缺了会自动装。打标签需要一个能看图的 AI（Codex、Claude Code 等），不用另买接口。
 
-ClipMind 是 [ReelCrew](https://github.com/deanysw/reelcrew)（AI 短视频团队）的素材底座，也可以单独使用。
-
 ## 能做什么
 
 | 你说 | ClipMind 做 |
@@ -29,9 +30,10 @@ ClipMind 是 [ReelCrew](https://github.com/deanysw/reelcrew)（AI 短视频团�
 | 「把这个文件夹设成素材库」 | 建好 `.clipmind/`，带你写产品识别卡 |
 | 「新素材处理一下」 | 找出新视频，按内容去重，改名或挪了位置的自动认回；按画面变化切镜头，每个镜头导出成独立文件，先放「镜头库/_待打标」 |
 | 「都打上标签」 | AI 逐个看预览图，写画面、产品、场景、动作、能证明的卖点、适合当开头还是做证明、能不能直接用；整批校验后写入，镜头文件自动挪进 产品/用途 文件夹 |
-| 「找 10 个户外边走边用的镜头」 | 按标签排序，默认只给能直接用、没用满的 |
+| 「找 10 个户外边走边用的镜头」 | 按标签排序，默认只给能直接用、没用满的；可按产品、场景、拍摄设备筛选；只有沾边的结果时直接说没找到 |
 | 「按这段脚本配镜头，缺的列出来」 | 每句给候选镜头，同一条视频不重复用一个镜头，没有的列进补拍清单 |
 | 「把选好的打包给我」 | 每个镜头切成独立片段（或给完整原片），打成 ZIP，附清单 |
+| 「哪些画面拍过、还缺什么？」 | 按产品×用途统计可用镜头，列出偏少的组合；给一张需要的画面清单，逐条标出已有 / 缺 |
 | 「这个镜头用了几次？」 | 用量账本：每个镜头用进了哪条成片，默认最多 3 次 |
 
 ## 安装
@@ -67,7 +69,7 @@ cd clipmind && ./install.sh      # 把 Skill 装到 ~/.codex/skills 和/或 ~/.c
 ## 命令行
 
 ```text
-clipmind setup                      自动安装 FFmpeg
+clipmind setup                      自动安装 FFmpeg（没有包管理器就下载免安装版，不要管理员权限）
 clipmind init <文件夹>              设为素材库
 clipmind doctor                     体检（环境、产品、镜头数、找不到的原片）
 clipmind scan                       新视频 / 被挪动的（自动认回）/ 重复的
@@ -76,11 +78,12 @@ clipmind split --all-new            只拆镜头
 clipmind organize                   按标签重新归类镜头文件（改了规则或标签后用）
 clipmind pending                    待打标镜头
 clipmind tag --file tags.json       提交标签（格式见 skills/clipmind/references/tag-schema.md）
-clipmind find "关键词" [--product P] [--usage hook|pain|demo|proof|scene|cta]
+clipmind find "关键词" [--product P] [--scene S] [--device 设备] [--usage hook|pain|demo|proof|scene|cta]
 clipmind show <id>                  镜头详情
 clipmind match lines.json --out match.json     按脚本配镜头
 clipmind use <id...> --video <成片名>          记账
 clipmind usage                      用量统计
+clipmind coverage [--needs 清单.txt]  哪些画面拍过、哪些还缺
 clipmind clip <id> --out x.mp4      切出一个镜头
 clipmind pack <id...> --out x.zip   打包（--from-match match.json / --originals）
 clipmind mcp                        以 MCP 服务运行
@@ -101,7 +104,7 @@ clipmind mcp                        以 MCP 服务运行
 }
 ```
 
-提供的工具：`library_status` `auto_process` `organize_shots` `scan_new` `split_new` `pending_shots` `submit_tags` `find_shots` `show_shot` `match_script` `record_use` `usage_report` `pack_shots`。
+提供的工具：`library_status` `auto_process` `organize_shots` `scan_new` `split_new` `pending_shots` `submit_tags` `find_shots` `show_shot` `match_script` `coverage_report` `record_use` `usage_report` `pack_shots`。
 
 ## 素材库里有什么
 
@@ -132,6 +135,7 @@ clipmind mcp                        以 MCP 服务运行
 
 - [x] 0.1：入库去重、拆镜、打标校验、找镜头、按脚本配镜、用量账本、打包、MCP
 - [x] 0.2：镜头导出成文件，按标签自动归类（规则可改）；`auto` 一条命令处理新素材
+- [x] 0.3：长镜头自动再切、6 帧预览、拍摄设备筛选、哪些拍过/哪些缺（coverage）、没有包管理器也能装 FFmpeg
 - [ ] 本地语义搜索：意思相近的说法也能搜到，不依赖 AI 助手
 - [ ] 本地网页素材墙：浏览、筛选、预览、人工复核
 - [ ] 镜头低码率预览片段

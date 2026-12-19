@@ -65,6 +65,22 @@ python3 -c "import zipfile,sys;n=zipfile.ZipFile(sys.argv[1]).namelist();assert 
 mkdir -p "$T/lib/archive"; mv "$T/lib/day1/a.mp4" "$T/lib/archive/a.mp4"; rm "$T/lib/day1/a-copy.mp4"
 [ "$($C scan | j 'd["moved_relinked"]')" = "1" ]
 [ "$($C show "$first" | j 'd["source"]')" = "archive/a.mp4" ]
+# a phone one-take is cut into shots no longer than split_max_shot_seconds, with a 6-frame sheet
+ffmpeg -v error -f lavfi -i "testsrc2=s=640x360:d=30" -r 30 "$T/lib/day1/long.mp4"
+[ "$($C split day1/long.mp4 | j 'd["results"][0]["shots"]')" -ge 3 ]
+sheet=$($C pending --limit 50 | j '[i["sheet"] for i in d["items"] if i["seconds"] > 4][0]')
+[ "$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$sheet")" = "720" ]
+# a query that only grazes the tags is reported as not found
+[ "$($C find "户外 无人机 航拍 夜景 雪山" | j 'd["found"]')" = "0" ]
+# what has been shot / what is missing
+printf "户外 行走\n无人机 航拍\n" > "$T/work/needs.txt"
+cov=$($C coverage --needs "$T/work/needs.txt")
+[ "$(echo "$cov" | j 'd["missing"]')" = "['无人机 航拍']" ]
+[ "$(echo "$cov" | j '[r["status"] for r in d["needs"]][0]')" = "已有" ]
+# camera model is read from the file and can be filtered on
+ffmpeg -v error -f lavfi -i "testsrc2=s=640x360:d=2" -metadata com.apple.quicktime.model="iPhone 15 Pro" -movflags use_metadata_tags "$T/lib/day1/cam.mov"
+$C split day1/cam.mov >/dev/null
+grep -q "iPhone 15 Pro" "$T/lib/.clipmind/index.json"
 # MCP over stdio
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \

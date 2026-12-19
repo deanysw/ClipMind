@@ -9,23 +9,31 @@ point another computer (or another AI) at the same folder and it sees the same s
 
 Run `clipmind.py -h` for commands, `clipmind.py mcp` to serve the library over MCP (stdio).
 """
-import argparse, csv, datetime, hashlib, io, json, math, os, re, shutil, subprocess, sys, tempfile, zipfile
+import argparse, csv, datetime, hashlib, io, json, math, os, platform, re, shutil, stat, subprocess, sys, tempfile
+import urllib.request, zipfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SCHEMA = "clipmind/v1"
 DATA = ".clipmind"
 LEGACY_DATA = (".reelcrew",)          # older libraries keep working in place
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm"}
 CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "clipmind"
 LEGACY_CONF = [CONF_DIR.parent / "reelcrew"]
+# Where `setup` puts its own FFmpeg when there is no package manager. Put on PATH for this process and its children.
+BIN_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "clipmind" / "bin"
+if BIN_DIR.is_dir() and str(BIN_DIR) not in os.environ.get("PATH", "").split(os.pathsep):
+    os.environ["PATH"] = str(BIN_DIR) + os.pathsep + os.environ.get("PATH", "")
+# Static FFmpeg + FFprobe builds (zip per platform), the same ones the static-ffmpeg PyPI package uses.
+STATIC_FFMPEG = "https://github.com/zackees/ffmpeg_bins/raw/main/v8.0/{}.zip"
 RISK = ["可直接使用", "需要人工确认", "产品形态存疑", "画面不可用"]
 USAGE = ["hook", "pain", "demo", "proof", "scene", "cta"]
 REQUIRED = ["shot_title", "description", "product", "scene", "action", "shot_type",
             "selling_points", "script_usage", "hook_score", "risk_status"]
 BANNED_WORDS = ["可能", "无法确认", "maybe", "possibly"]
 DEFAULT_CONFIG = {"max_uses": 3, "split_max_seconds": 3600, "split_max_shots": 400, "split_threshold": 0.32,
+                  "split_max_shot_seconds": 10,
                   "shots_dir": "镜头库", "export_clips": True, "organize_by": "{product}/{usage}"}
 USAGE_NAMES = {"hook": "开头", "pain": "痛点", "demo": "演示", "proof": "证明", "scene": "场景", "cta": "行动号召"}
 UNTAGGED_DIR = "_待打标"
@@ -157,6 +165,25 @@ def duration(path):
     return d
 
 
+def probe_meta(path):
+    """Camera make/model and recording time from the file's own metadata, when the camera wrote them."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json", str(path)],
+                       capture_output=True, text=True, timeout=60)
+    try:
+        j = json.loads(r.stdout or "{}")
+    except ValueError:
+        return {}
+    tags = {}
+    for t in [j.get("format", {}).get("tags", {})] + [st.get("tags", {}) for st in j.get("streams", [])]:
+        for k, v in t.items():
+            tags.setdefault(k.lower(), v)
+    make = next((tags[k] for k in ("com.apple.quicktime.make", "make", "com.android.manufacturer") if tags.get(k)), "")
+    model = next((tags[k] for k in ("com.apple.quicktime.model", "model", "com.android.model") if tags.get(k)), "")
+    device = " ".join(x for x in (make, model) if x and x not in model) or model or make
+    when = tags.get("com.apple.quicktime.creationdate") or tags.get("creation_time") or ""
+    return {k: v for k, v in (("device", device.strip()), ("recorded_at", when)) if v}
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -165,34 +192,62 @@ def sha256(path):
     return h.hexdigest()
 
 
-def scene_edges(path, length, threshold):
-    """Cut where the picture changes; a long continuous action stays one shot."""
+def scene_scores(path):
+    """(time, scene-change score) for every frame that changes at all."""
     r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", str(path), "-an", "-vf",
-                        f"scale=320:-2,select='gt(scene,{threshold})',showinfo", "-f", "null", "-"],
-                       capture_output=True, timeout=900)
+                        "scale=320:-2,select='gt(scene,0.05)',metadata=print", "-f", "null", "-"],
+                       capture_output=True, timeout=1800)
+    times = [float(x) for x in re.findall(rb"pts_time:([0-9.]+)", r.stderr)]
+    scores = [float(x) for x in re.findall(rb"lavfi\.scene_score=([0-9.]+)", r.stderr)]
+    return list(zip(times, scores))
+
+
+def scene_edges(path, length, threshold, max_shot=0):
+    """Cut where the picture changes. A shot longer than max_shot (a phone one-take) is cut again at its
+    strongest softer changes, and only if it has none, evenly, so every shot stays short enough to use."""
+    marks = scene_scores(path)
     edges = [0.0]
-    for t in re.findall(rb"pts_time:\s*([0-9.]+)", r.stderr):
-        v = float(t)
-        if edges[-1] + 0.8 < v < length - 0.5:
-            edges.append(v)
+    for t, sc in marks:
+        if sc > threshold and edges[-1] + 0.8 < t < length - 0.5:
+            edges.append(t)
     edges.append(length)
-    return edges
+    if not max_shot:
+        return edges
+    out = [0.0]
+    for a, b in zip(edges, edges[1:]):
+        inner = [a]
+        while b - inner[-1] > max_shot:
+            lo, hi = inner[-1] + max_shot * 0.4, min(inner[-1] + max_shot, b - 1.0)
+            soft = [(sc, t) for t, sc in marks if lo <= t <= hi]
+            if soft and max(soft)[0] > threshold / 4:
+                inner.append(max(soft)[1])
+            else:
+                n = math.ceil((b - inner[-1]) / max_shot)
+                inner.append(inner[-1] + (b - inner[-1]) / n)
+        out += inner[1:] + [b]
+    return out
 
 
 def contact_sheet(src, a, b, dst):
-    """Three frames side by side (start / middle / end) for the tagger to look at."""
+    """Frames in time order for the tagger: 3 side by side for a short shot, 6 (two rows) for a longer one."""
+    ratios = (0.12, 0.5, 0.88) if b - a <= 4 else (0.05, 0.23, 0.41, 0.59, 0.77, 0.95)
+    h = 480 if len(ratios) == 3 else 360
     with tempfile.TemporaryDirectory() as td:
         frames = []
-        for i, ratio in enumerate((0.12, 0.5, 0.88)):
+        for i, ratio in enumerate(ratios):
             ts = a + (b - a) * ratio
             f = Path(td) / f"{i}.jpg"
             subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{ts:.3f}", "-i", str(src),
-                            "-frames:v", "1", "-vf", "scale=-2:480", str(f)], check=True, timeout=60)
+                            "-frames:v", "1", "-vf", f"scale=-2:{h}", str(f)], check=True, timeout=60)
             frames.append(f)
         args = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
         for f in frames:
             args += ["-i", str(f)]
-        args += ["-filter_complex", "[0][1][2]hstack=inputs=3", "-q:v", "4", str(dst)]
+        if len(frames) == 3:
+            fc = "[0][1][2]hstack=inputs=3"
+        else:
+            fc = "[0][1][2]hstack=inputs=3[r1];[3][4][5]hstack=inputs=3[r2];[r1][r2]vstack=inputs=2"
+        args += ["-filter_complex", fc, "-q:v", "4", str(dst)]
         subprocess.run(args, check=True, timeout=60)
 
 
@@ -222,16 +277,50 @@ def cmd_setup(a):
     """Install FFmpeg. Python itself is already running."""
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
         return {"ok": True, "ffmpeg": "已安装", "python": sys.version.split()[0]}
-    plan = install_plan()
-    if not plan:
-        if sys.platform == "darwin":
-            raise Stop("Mac 上没有 Homebrew。先在终端运行 https://brew.sh 首页那行安装命令，再运行 clipmind.py setup")
-        raise Stop("没找到包管理器，请从 https://ffmpeg.org/download.html 下载安装 FFmpeg")
-    print("正在安装 FFmpeg: " + " ".join(plan), file=sys.stderr)
-    r = subprocess.run(plan, stdout=sys.stderr)
-    ok = r.returncode == 0 and bool(shutil.which("ffmpeg"))
-    return {"ok": ok, "ran": " ".join(plan),
-            "note": "装好了" if ok else "安装没完成；Windows 装完需要重开终端，其他情况按上面的报错处理"}
+    plan = None if a.portable else install_plan()
+    if plan:
+        print("正在安装 FFmpeg: " + " ".join(plan), file=sys.stderr)
+        r = subprocess.run(plan, stdout=sys.stderr)
+        if r.returncode == 0 and shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            return {"ok": True, "ran": " ".join(plan), "note": "装好了"}
+        print("包管理器没装成，改为直接下载免安装版", file=sys.stderr)
+    return download_ffmpeg()
+
+
+def download_ffmpeg():
+    """No Homebrew / winget / apt: download a static FFmpeg + FFprobe into ClipMind's own folder. No admin rights."""
+    machine = platform.machine().lower()
+    arm = machine in ("arm64", "aarch64")
+    key = {"darwin": "darwin_arm64" if arm else "darwin", "win32": "win32"}.get(
+        sys.platform, "linux_arm64" if arm else "linux")
+    url = STATIC_FFMPEG.format(key)
+    print(f"正在下载免安装版 FFmpeg（约 50–80 MB）: {url}", file=sys.stderr)
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        z = Path(td) / "ffmpeg.zip"
+        try:
+            with urllib.request.urlopen(url, timeout=600) as r, open(z, "wb") as f:
+                shutil.copyfileobj(r, f)
+            zipfile.ZipFile(z).extractall(Path(td) / "x")
+        except (OSError, zipfile.BadZipFile) as e:
+            raise Stop(f"下载 FFmpeg 失败（{e}）。请检查网络后重试，或从 https://ffmpeg.org/download.html 手动安装")
+        exe = ".exe" if sys.platform == "win32" else ""
+        got = []
+        for name in ("ffmpeg", "ffprobe"):
+            hit = next((p for p in (Path(td) / "x").rglob(name + exe) if p.is_file()), None)
+            if not hit:
+                raise Stop(f"下载的压缩包里没有 {name}，请从 https://ffmpeg.org/download.html 手动安装")
+            dst = BIN_DIR / (name + exe)
+            shutil.copy2(hit, dst)
+            dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            if sys.platform == "darwin":
+                subprocess.run(["xattr", "-d", "com.apple.quarantine", str(dst)], capture_output=True)
+            got.append(str(dst))
+    if str(BIN_DIR) not in os.environ["PATH"].split(os.pathsep):
+        os.environ["PATH"] = str(BIN_DIR) + os.pathsep + os.environ["PATH"]
+    ok = subprocess.run([str(BIN_DIR / ("ffmpeg" + exe)), "-version"], capture_output=True).returncode == 0
+    return {"ok": ok, "installed": got,
+            "note": "装好了。ClipMind 会自己找到它，不用改系统设置" if ok else "下载了但运行不了，请手动安装 FFmpeg"}
 
 
 def cmd_init(a):
@@ -361,12 +450,13 @@ def shot_folder(s, cfg):
     fields = {"product": t.get("product") or "未识别", "usage": USAGE_NAMES.get(usage, usage),
               "scene": t.get("scene") or "未分类", "shot_type": t.get("shot_type") or "未分类",
               "risk": t.get("risk_status") or "未分类", "source_folder": str(Path(s["source"]).parent) or "根目录",
-              "month": str(s.get("created", ""))[:7] or "未知"}
+              "month": str(s.get("recorded_at") or s.get("created", ""))[:7] or "未知",
+              "device": s.get("device") or "未知设备"}
     try:
         rule = cfg["organize_by"].format(**fields)
     except (KeyError, IndexError, ValueError):
         raise Stop(f"config.json 里 organize_by 写错了：{cfg['organize_by']}。可用 {{product}} {{usage}} {{scene}} "
-                   "{shot_type} {risk} {source_folder} {month}，用 / 分层")
+                   "{shot_type} {risk} {source_folder} {month} {device}，用 / 分层")
     return "/".join(safe_name(x) for x in rule.split("/") if x.strip()) or "未分类"
 
 
@@ -450,7 +540,8 @@ def split_one(root, rel, cfg, threshold, force=False):
         twin = next((r for r, s in index_of(root)["sources"].items() if s.get("sha256") == digest and r != rel), None)
         if twin:
             return {"path": rel, "skipped": f"和 {twin} 内容完全相同，不重复拆"}
-    edges = scene_edges(p, length, threshold)
+    meta = probe_meta(p)
+    edges = scene_edges(p, length, threshold, cfg.get("split_max_shot_seconds") or 0)
     if len(edges) - 1 > cfg["split_max_shots"]:
         raise Stop(f"切出 {len(edges)-1} 个镜头，超过上限 {cfg['split_max_shots']}，调高 --threshold 再试")
     shots = []
@@ -460,7 +551,7 @@ def split_one(root, rel, cfg, threshold, force=False):
         contact_sheet(p, s, e, sheet)
         shots.append({"id": sid, "source": rel, "source_sha256": digest, "start": round(s, 3),
                       "end": round(e, 3), "sheet": sheet.relative_to(root).as_posix(),
-                      "status": "待打标", "tags": None, "created": now()})
+                      "status": "待打标", "tags": None, "created": now(), **meta})
     if (p.stat().st_size, p.stat().st_mtime_ns) != before:
         raise Stop("拆条过程中文件被改动，本次作废")
     with Lock(root):
@@ -471,7 +562,7 @@ def split_one(root, rel, cfg, threshold, force=False):
                 continue  # 重拆不覆盖已经打好的标签
             idx["shots"][s["id"]] = s
         idx["sources"][rel] = {"size": before[0], "sha256": digest, "seconds": round(length, 2),
-                               "shots": len(shots), "split_at": now()}
+                               "shots": len(shots), "split_at": now(), **meta}
         if cfg["export_clips"]:
             file_shots(root, idx, [s["id"] for s in shots], cfg)
         save(data_dir(root) / "index.json", idx)
@@ -620,7 +711,8 @@ def tokens(text):
     return set(words) | {a + b for a, b in zip(cjk, cjk[1:])} | set(cjk)
 
 
-def search(root, query, product=None, usage=None, include_review=False, include_used=False, no_ai=False):
+def search(root, query, product=None, usage=None, include_review=False, include_used=False, no_ai=False,
+           device=None, scene=None):
     """Rank tagged shots for a query, best first."""
     idx = index_of(root)
     cap = config_of(root)["max_uses"]
@@ -637,12 +729,16 @@ def search(root, query, product=None, usage=None, include_review=False, include_
             continue
         if no_ai and t.get("ai_generated"):
             continue
+        if device and device.lower() not in str(s.get("device", "")).lower():
+            continue
+        if scene and scene not in str(t.get("scene", "")):
+            continue
         if t["risk_status"] == "画面不可用" or (t["risk_status"] != "可直接使用" and not include_review):
             continue
         n = used.get(s["id"], 0)
         if n >= cap and not include_used:
             continue
-        hay = " ".join(str(v) for k, v in t.items() if k != "notes")
+        hay = " ".join(str(v) for k, v in t.items() if k != "notes") + " " + str(s.get("device", ""))
         overlap = len(q & tokens(hay))
         if q and overlap == 0:
             continue
@@ -653,15 +749,20 @@ def search(root, query, product=None, usage=None, include_review=False, include_
                      "source": s["source"], "start": s["start"], "end": s["end"],
                      "ai_generated": bool(t.get("ai_generated")), "used": n, "left": max(0, cap - n),
                      "risk": t["risk_status"], "sheet": str(root / s["sheet"]),
-                     "file": str(root / s["file"]) if s.get("file") else None})
+                     "file": str(root / s["file"]) if s.get("file") else None, "device": s.get("device")})
     hits.sort(key=lambda h: (-h["score"], h["used"]))
     return hits
 
 
 def cmd_find(a):
     root = library_root(a.library)
-    hits = search(root, a.query, a.product, a.usage, a.include_review, a.include_used, a.no_ai)
-    return {"query": a.query, "found": len(hits), "items": hits[: a.limit]}
+    hits = search(root, a.query, a.product, a.usage, a.include_review, a.include_used, a.no_ai, a.device, a.scene)
+    good = [h for h in hits if h["coverage"] >= a.min_coverage]
+    if hits and not good:
+        return {"query": a.query, "found": 0, "items": [],
+                "note": "没找到匹配的镜头。只有几个沾边的（见 near_misses），换个说法再找，或列进补拍清单",
+                "near_misses": [{k: h[k] for k in ("id", "title", "coverage")} for h in hits[:3]]}
+    return {"query": a.query, "found": len(good), "items": good[: a.limit]}
 
 
 def cmd_show(a):
@@ -728,6 +829,44 @@ def cmd_match(a):
     if a.out:
         save(Path(a.out).expanduser().resolve(), result)
         result["saved"] = str(Path(a.out).expanduser().resolve())
+    return result
+
+
+def cmd_coverage(a):
+    """What has been shot and what is still missing: usable / unused shots per product x usage, plus an
+    optional list of pictures you need (one per line) checked against the library."""
+    root = library_root(a.library)
+    cfg = config_of(root)
+    used = uses_of(root)
+    cap = cfg["max_uses"]
+    idx = index_of(root)
+    grid = {}
+    for s in idx["shots"].values():
+        t = s.get("tags")
+        if s["status"] != "已打标" or not t or t["risk_status"] == "画面不可用":
+            continue
+        if a.product and t["product"] != a.product:
+            continue
+        for u in t.get("script_usage") or []:
+            c = grid.setdefault(t["product"], {}).setdefault(USAGE_NAMES.get(u, u), {"usable": 0, "left": 0})
+            if t["risk_status"] == "可直接使用":
+                c["usable"] += 1
+                c["left"] += used.get(s["id"], 0) < cap
+    thin = [{"product": p, "usage": USAGE_NAMES[u], "left": grid.get(p, {}).get(USAGE_NAMES[u], {}).get("left", 0)}
+            for p in sorted(grid) for u in USAGE
+            if grid.get(p, {}).get(USAGE_NAMES[u], {}).get("left", 0) < a.min_left]
+    result = {"ok": True, "by_product": grid, "thin": thin,
+              "note": f"thin = 能直接用、还没用满的镜头少于 {a.min_left} 个的组合，优先补拍"}
+    if a.needs:
+        needs = [x.strip() for x in Path(a.needs).read_text(encoding="utf-8").splitlines() if x.strip()]
+        rows = []
+        for n in needs:
+            hits = [h for h in search(root, n, a.product, include_review=True) if h["coverage"] >= 0.3]
+            ok_hits = [h for h in hits if h["risk"] == "可直接使用" and h["left"] > 0]
+            rows.append({"need": n, "status": "已有" if ok_hits else ("待确认" if hits else "缺"),
+                         "shots": [h["id"] for h in (ok_hits or hits)[:3]]})
+        result["needs"] = rows
+        result["missing"] = [r["need"] for r in rows if r["status"] == "缺"]
     return result
 
 
@@ -873,10 +1012,13 @@ MCP_TOOLS = {
     "find_shots": (_s("按关键词找可用镜头，默认只给可直接使用且没用满的。",
                       query={"type": "string", "required": True}, product={"type": "string"},
                       usage={"type": "string", "enum": USAGE}, limit={"type": "integer"},
+                      device={"type": "string", "description": "拍摄设备"}, scene={"type": "string"},
                       include_review={"type": "boolean", "description": "也要需要人工确认的"}),
                    lambda x: ["find", x["query"], "--limit", str(x.get("limit", 10))]
                    + (["--product", x["product"]] if x.get("product") else [])
                    + (["--usage", x["usage"]] if x.get("usage") else [])
+                   + (["--device", x["device"]] if x.get("device") else [])
+                   + (["--scene", x["scene"]] if x.get("scene") else [])
                    + (["--include-review"] if x.get("include_review") else [])),
     "show_shot": (_s("镜头详情：原片位置、起止秒、标签、用量、预览图。", id={"type": "string", "required": True}),
                   lambda x: ["show", x["id"]]),
@@ -888,6 +1030,9 @@ MCP_TOOLS = {
     "record_use": (_s("记账：这些镜头用进了哪条成片。", ids={"type": "array", "items": {"type": "string"}, "required": True},
                       video={"type": "string", "required": True}),
                    lambda x: ["use", *x["ids"], "--video", x["video"], "--by", "mcp"]),
+    "coverage_report": (_s("哪些画面拍过、哪些还缺：按产品×用途统计可用镜头；可传需要的画面清单逐条核对。",
+                           product={"type": "string"}, needs={"type": "array", "items": {"type": "string"}}),
+                        None),
     "usage_report": (_s("用量统计：多少镜头没用过、多少用满了、按产品分。"), lambda x: ["usage"]),
     "pack_shots": (_s("把镜头切成独立片段（或原片）打成 ZIP，附清单。",
                       ids={"type": "array", "items": {"type": "string"}, "required": True},
@@ -903,6 +1048,16 @@ def mcp_call(name, args, library):
             json.dump(args["tags"], f, ensure_ascii=False)
         try:
             return run(base + ["tag", "--file", f.name, "--by", args.get("by", "mcp")])
+        finally:
+            os.unlink(f.name)
+    if name == "coverage_report":
+        extra = ["--product", args["product"]] if args.get("product") else []
+        if not args.get("needs"):
+            return run(base + ["coverage"] + extra)
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+            f.write("\n".join(args["needs"]))
+        try:
+            return run(base + ["coverage", "--needs", f.name] + extra)
         finally:
             os.unlink(f.name)
     if name == "match_script":
@@ -977,7 +1132,8 @@ def parser():
     p.add_argument("--library", help="素材库文件夹（默认用 init 记住的那个，或环境变量 CLIPMIND_LIBRARY）")
     p.add_argument("--version", action="version", version=VERSION)
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("setup", help="自动安装 FFmpeg")
+    s = sub.add_parser("setup", help="自动安装 FFmpeg")
+    s.add_argument("--portable", action="store_true", help="不用包管理器，直接下载免安装版")
     s = sub.add_parser("init", help="把一个文件夹设为素材库"); s.add_argument("library_path", nargs="?")
     sub.add_parser("doctor", help="体检")
     s = sub.add_parser("scan", help="找新视频，认回被挪动的，跳过重复的"); s.add_argument("--limit", type=int, default=50)
@@ -993,6 +1149,8 @@ def parser():
     s.add_argument("--product"); s.add_argument("--usage", choices=USAGE); s.add_argument("--limit", type=int, default=10)
     s.add_argument("--include-review", action="store_true"); s.add_argument("--include-used", action="store_true")
     s.add_argument("--no-ai", action="store_true", help="不要 AI 生成的镜头")
+    s.add_argument("--min-coverage", type=float, default=0.3, help="关键词至少命中多少比例才算找到")
+    s.add_argument("--device", help="拍摄设备，如 iPhone 15、DJI"); s.add_argument("--scene", help="场景，如 户外")
     s = sub.add_parser("show", help="镜头详情"); s.add_argument("id")
     s = sub.add_parser("match", help="按脚本逐句配镜头"); s.add_argument("script")
     s.add_argument("--product"); s.add_argument("--per-line", type=int, default=3)
@@ -1001,6 +1159,9 @@ def parser():
     s = sub.add_parser("use", help="记账：镜头用进了哪条成片"); s.add_argument("ids", nargs="+")
     s.add_argument("--video", required=True); s.add_argument("--by", default="")
     sub.add_parser("usage", help="用量统计")
+    s = sub.add_parser("coverage", help="哪些画面拍过、哪些还缺"); s.add_argument("--product")
+    s.add_argument("--needs", help="需要的画面清单（txt，一行一个），逐条核对有没有")
+    s.add_argument("--min-left", type=int, default=3)
     s = sub.add_parser("clip", help="切出一个镜头"); s.add_argument("id"); s.add_argument("--out", required=True)
     s = sub.add_parser("pack", help="打包镜头或原片成 ZIP"); s.add_argument("ids", nargs="*")
     s.add_argument("--from-match"); s.add_argument("--out", required=True); s.add_argument("--originals", action="store_true")
