@@ -3,6 +3,8 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+# FFmpeg that `clipmind.py setup` downloaded (no package manager) lives here, not on PATH
+export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/clipmind/bin:$PATH"
 export XDG_CONFIG_HOME="$T/conf"
 C="python3 $here/skills/clipmind/scripts/clipmind.py"
 j() { python3 -c "import json,sys;d=json.load(sys.stdin);print(eval(sys.argv[1]))" "$1"; }
@@ -97,4 +99,12 @@ PY
 # legacy .reelcrew library still opens
 mkdir -p "$T/old"; mv "$T/lib/.clipmind" "$T/old/.reelcrew"; mv "$T/lib/archive" "$T/old/"
 [ "$($C --library "$T/old" doctor | j 'd["shots_tagged"]')" -ge 2 ]
+# ffprobe output quirks: some static builds print "24.93," ; errors come in three plain parts
+python3 - "$here/skills/clipmind/scripts" <<'PY'
+import sys; sys.path.insert(0, sys.argv[1]); import clipmind as cm
+assert cm.parse_seconds("24.933333,\n") == 24.933333 and cm.parse_seconds("N/A") is None
+r = cm.stop_report(cm.Stop("x", fix="运行 clipmind.py setup", ask="?"))
+assert r["fix"] == "运行 clipmind.py setup" and r["ask_user"] == "?" and r["explain"] == "x"
+cm.PROG = "act.py"; assert cm.hint("运行 clipmind.py setup") == "运行 act.py setup"
+PY
 echo "smoke test passed"

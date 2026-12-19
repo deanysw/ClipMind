@@ -14,7 +14,7 @@ import urllib.request, zipfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 SCHEMA = "clipmind/v1"
 DATA = ".clipmind"
 LEGACY_DATA = (".reelcrew",)          # older libraries keep working in place
@@ -40,8 +40,46 @@ UNTAGGED_DIR = "_待打标"
 UNUSABLE_DIR = "_不可用"
 
 
+PROG = "clipmind.py"  # name shown in hints; tools that wrap ClipMind (e.g. ReelCrew's act.py) set their own
+
+
 class Stop(Exception):
-    """A problem the user can fix. Reported as {"ok": false, "stop": ...}."""
+    """A problem the user can fix. Reported in three plain parts: what happened (stop / explain),
+    how to fix it (fix) and, when a person has to decide or check something, what to ask them (ask_user)."""
+
+    def __init__(self, msg, fix=None, ask=None):
+        super().__init__(msg)
+        self.fix, self.ask = fix, ask
+
+
+def hint(text):
+    """Commands in messages use the name the user actually runs."""
+    return re.sub(r"clipmind\.py(?= [a-z])", PROG, text) if isinstance(text, str) else text
+
+
+def hint_all(obj):
+    if isinstance(obj, str):
+        return hint(obj)
+    if isinstance(obj, list):
+        return [hint_all(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: hint_all(v) for k, v in obj.items()}
+    return obj
+
+
+def stop_report(e):
+    msg = hint(str(e))
+    rep = {"ok": False, "stop": msg, "explain": msg}
+    rep["fix"] = hint(getattr(e, "fix", None)) or "按上面的说明处理后，重新运行同一条命令"
+    if getattr(e, "ask", None):
+        rep["ask_user"] = e.ask
+    return rep
+
+
+def parse_seconds(text):
+    """First number in ffprobe output. Some static FFmpeg builds print '24.933333,' for csv output."""
+    m = re.search(r"[0-9]+(?:\.[0-9]+)?", text or "")
+    return float(m.group()) if m else None
 
 
 def now():
@@ -68,10 +106,12 @@ def remembered_library():
 def library_root(arg=None):
     raw = arg or os.environ.get("CLIPMIND_LIBRARY") or os.environ.get("REELCREW_LIBRARY") or remembered_library()
     if not raw:
-        raise Stop("还没有素材库。先运行: clipmind.py init <你的素材文件夹>")
+        raise Stop("还没有素材库。", fix="运行: clipmind.py init <你的素材文件夹>",
+                   ask="你的素材放在哪个文件夹？（移动硬盘、NAS 都可以）")
     root = Path(raw).expanduser().resolve()
     if not root.is_dir():
-        raise Stop(f"素材文件夹不存在或未连接: {root}")
+        raise Stop(f"素材文件夹不存在或未连接: {root}", fix="接上移动硬盘或连上 NAS 后重试；文件夹换了位置就重新 init",
+                   ask="素材所在的硬盘或 NAS 现在连着吗？")
     if not find_data(root):
         raise Stop(f"{root} 还没初始化。运行: clipmind.py init \"{root}\"")
     return root
@@ -135,7 +175,7 @@ def products_of(root):
 def need_ffmpeg():
     for b in ("ffmpeg", "ffprobe"):
         if not shutil.which(b):
-            raise Stop("缺 FFmpeg。运行 clipmind.py setup 自动安装")
+            raise Stop("缺 FFmpeg（处理视频的工具）。", fix="运行 clipmind.py setup 自动安装，不需要管理员权限")
 
 
 def install_plan():
@@ -154,15 +194,26 @@ def install_plan():
 
 
 def duration(path):
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
                        capture_output=True, text=True, timeout=60)
     try:
-        d = float(r.stdout.strip())
-    except ValueError:
-        raise Stop(f"读不出时长: {path}")
-    if not math.isfinite(d) or d <= 0:
-        raise Stop(f"时长异常: {path}")
+        d = float(json.loads(r.stdout or "{}").get("format", {}).get("duration"))
+    except (ValueError, TypeError):
+        d = parse_seconds(r.stdout)
+    if d is None or not math.isfinite(d) or d <= 0:
+        raise Stop(f"读不出这个文件的时长: {path}", fix="多半是文件没拷完或已损坏。用播放器打开看看，坏了就重新拷一份",
+                   ask="这个文件在播放器里能正常播放吗？")
     return d
+
+
+def stream_duration(path, stream="v:0"):
+    """Duration of one stream (falls back to None when the container doesn't say)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries", "stream=duration",
+                        "-of", "json", str(path)], capture_output=True, text=True, timeout=60)
+    try:
+        return float(json.loads(r.stdout or "{}")["streams"][0]["duration"])
+    except (ValueError, TypeError, KeyError, IndexError):
+        return parse_seconds(r.stdout)
 
 
 def probe_meta(path):
@@ -195,7 +246,7 @@ def sha256(path):
 def scene_scores(path):
     """(time, scene-change score) for every frame that changes at all."""
     r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", str(path), "-an", "-vf",
-                        "scale=320:-2,select='gt(scene,0.05)',metadata=print", "-f", "null", "-"],
+                        "scale=320:-2,select='gt(scene,0.02)',metadata=print", "-f", "null", "-"],
                        capture_output=True, timeout=1800)
     times = [float(x) for x in re.findall(rb"pts_time:([0-9.]+)", r.stderr)]
     scores = [float(x) for x in re.findall(rb"lavfi\.scene_score=([0-9.]+)", r.stderr)]
@@ -204,7 +255,8 @@ def scene_scores(path):
 
 def scene_edges(path, length, threshold, max_shot=0):
     """Cut where the picture changes. A shot longer than max_shot (a phone one-take) is cut again at its
-    strongest softer changes, and only if it has none, evenly, so every shot stays short enough to use."""
+    strongest softer change (a pan, a hand coming in, a new angle), and only where the picture does not change
+    at all, evenly, so every shot stays short enough to use."""
     marks = scene_scores(path)
     edges = [0.0]
     for t, sc in marks:
@@ -219,7 +271,7 @@ def scene_edges(path, length, threshold, max_shot=0):
         while b - inner[-1] > max_shot:
             lo, hi = inner[-1] + max_shot * 0.4, min(inner[-1] + max_shot, b - 1.0)
             soft = [(sc, t) for t, sc in marks if lo <= t <= hi]
-            if soft and max(soft)[0] > threshold / 4:
+            if soft:
                 inner.append(max(soft)[1])
             else:
                 n = math.ceil((b - inner[-1]) / max_shot)
@@ -1102,7 +1154,7 @@ def cmd_mcp(a):
             try:
                 body, err = mcp_call(name, args, a.library), False
             except Stop as e:
-                body, err = {"ok": False, "stop": str(e)}, True
+                body, err = stop_report(e), True
             except Exception as e:  # keep the server alive, report the problem to the client
                 body, err = {"ok": False, "stop": f"{type(e).__name__}: {e}"}, True
             res = {"content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False, indent=1)}],
@@ -1180,16 +1232,24 @@ def run(argv):
     return globals()["cmd_" + a.cmd](a)
 
 
+def ffmpeg_failed(e):
+    detail = (e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or ""))[-400:]
+    return {"ok": False, "stop": "FFmpeg 处理视频时出错了。", "explain": "FFmpeg 处理视频时出错了。",
+            "fix": "常见原因：文件没拷完或损坏、硬盘中途断开。确认文件能正常播放、硬盘连着，再重跑同一条命令",
+            "ask_user": "素材所在的硬盘还连着吗？出错的文件能正常播放吗？", "detail": detail or str(e)}
+
+
 def main(argv=None):
     try:
         res = run(sys.argv[1:] if argv is None else argv)
     except Stop as e:
-        print(json.dumps({"ok": False, "stop": str(e)}, ensure_ascii=False, indent=2))
+        print(json.dumps(stop_report(e), ensure_ascii=False, indent=2))
         sys.exit(2)
     except subprocess.CalledProcessError as e:
-        print(json.dumps({"ok": False, "stop": f"FFmpeg 出错: {e}"}, ensure_ascii=False, indent=2))
+        print(json.dumps(ffmpeg_failed(e), ensure_ascii=False, indent=2))
         sys.exit(3)
     if res is not None:
+        res = hint_all(res)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if res.get("ok") is False:
             sys.exit(1)
