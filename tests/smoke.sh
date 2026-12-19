@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# End-to-end check with generated test videos. No API key, no network.
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+export XDG_CONFIG_HOME="$T/conf"
+C="python3 $here/skills/clipmind/scripts/clipmind.py"
+j() { python3 -c "import json,sys;d=json.load(sys.stdin);print(eval(sys.argv[1]))" "$1"; }
+mkdir -p "$T/lib/day1" "$T/work"
+ffmpeg -v error -f lavfi -i "testsrc2=s=1280x720:d=3" -f lavfi -i "smptebars=s=1280x720:d=3" \
+  -filter_complex "[0][1]concat=n=2:v=1" -r 30 "$T/lib/day1/a.mp4"
+cp "$T/lib/day1/a.mp4" "$T/lib/day1/a-copy.mp4"          # duplicate content, different name
+
+$C init "$T/lib" >/dev/null
+sed -i.bak 's/## 示例产品/## 测试产品/' "$T/lib/.clipmind/products.md"
+[ "$($C doctor | j 'd["ok"]')" = "True" ]
+[ "$($C scan | j 'd["new_videos"]')" = "2" ]
+out=$($C split --all-new)
+[ "$(echo "$out" | j 'sum(1 for r in d["results"] if "skipped" in r)')" = "1" ]   # copy skipped by SHA
+ids=$($C pending | j '" ".join(i["id"] for i in d["items"])')
+[ "$(echo $ids | wc -w)" -ge 2 ]
+python3 - "$T" $ids <<'PY'
+import json,sys
+T,ids=sys.argv[1],sys.argv[2:]
+words=["彩色条纹 开箱 桌面","手拿产品 户外 行走"]
+tags=[{"id":i,"shot_title":f"测试{n}","description":words[n%2],"product":"测试产品","scene":"桌面" if n%2==0 else "户外",
+       "action":"展示","shot_type":"全景","selling_points":["测试"],"script_usage":["demo"],"hook_score":5,
+       "risk_status":"可直接使用"} for n,i in enumerate(ids)]
+json.dump(tags,open(f"{T}/work/tags.json","w"),ensure_ascii=False)
+bad=[dict(tags[0],risk_status="随便")]
+json.dump(bad,open(f"{T}/work/bad.json","w"),ensure_ascii=False)
+json.dump([{"text":"Unbox it.","need":"开箱 桌面"},{"text":"Take it outside.","need":"户外 行走"},{"text":"Fly a drone.","need":"无人机 航拍"}],
+          open(f"{T}/work/script.json","w"),ensure_ascii=False)
+PY
+if $C tag --file "$T/work/bad.json" >/dev/null; then echo "bad tags should be rejected"; exit 1; fi
+[ "$($C tag --file "$T/work/tags.json" | j 'd["written"]')" -ge 2 ]
+[ "$($C find 户外 | j 'd["found"]')" -ge 1 ]
+m=$($C match "$T/work/script.json" --out "$T/work/match.json")
+[ "$(echo "$m" | j 'd["covered"]')" = "2" ]
+[ "$(echo "$m" | j 'd["missing"]')" = "1" ]
+first=$(echo $ids | cut -d' ' -f1)
+$C use "$first" --video v1 >/dev/null; $C use "$first" --video v2 >/dev/null; $C use "$first" --video v3 >/dev/null
+[ "$($C show "$first" | j 'd["used"]')" = "3" ]
+if [[ "$($C find --limit 50 | j '",".join(i["id"] for i in d["items"])')" == *"$first"* ]]; then echo "used-up shot still offered"; exit 1; fi
+$C pack --from-match "$T/work/match.json" --out "$T/work/pick.zip" >/dev/null
+python3 -c "import zipfile,sys;n=zipfile.ZipFile(sys.argv[1]).namelist();assert 'manifest.csv' in n and any(x.startswith('clips/') for x in n),n" "$T/work/pick.zip"
+# moved file is relinked, not re-split
+mkdir -p "$T/lib/archive"; mv "$T/lib/day1/a.mp4" "$T/lib/archive/a.mp4"; rm "$T/lib/day1/a-copy.mp4"
+[ "$($C scan | j 'd["moved_relinked"]')" = "1" ]
+[ "$($C show "$first" | j 'd["source"]')" = "archive/a.mp4" ]
+# MCP over stdio
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"find_shots","arguments":{"query":"户外"}}}' \
+  | $C mcp > "$T/mcp.out"
+python3 - "$T/mcp.out" <<'PY'
+import json,sys
+r=[json.loads(l) for l in open(sys.argv[1])]
+assert [x["id"] for x in r]==[1,2,3], r
+assert len(r[1]["result"]["tools"])>=10
+assert json.loads(r[2]["result"]["content"][0]["text"])["found"]>=1
+PY
+# legacy .reelcrew library still opens
+mkdir -p "$T/old"; mv "$T/lib/.clipmind" "$T/old/.reelcrew"; mv "$T/lib/archive" "$T/old/"
+[ "$($C --library "$T/old" doctor | j 'd["shots_tagged"]')" -ge 2 ]
+echo "smoke test passed"
