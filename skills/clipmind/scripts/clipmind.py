@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ClipMind - turn any folder of raw videos into a searchable shot library.
+"""ClipMind - turn hours of raw footage into sorted, tagged, ready-to-use shots.
 
     scan -> split -> tag -> find / match -> use -> pack
 
@@ -25,7 +25,7 @@ USAGE = ["hook", "pain", "demo", "proof", "scene", "cta"]
 REQUIRED = ["shot_title", "description", "product", "scene", "action", "shot_type",
             "selling_points", "script_usage", "hook_score", "risk_status"]
 BANNED_WORDS = ["可能", "无法确认", "maybe", "possibly"]
-DEFAULT_CONFIG = {"max_uses": 3, "split_max_seconds": 600, "split_max_shots": 60, "split_threshold": 0.32,
+DEFAULT_CONFIG = {"max_uses": 3, "split_max_seconds": 3600, "split_max_shots": 400, "split_threshold": 0.32,
                   "shots_dir": "镜头库", "export_clips": True, "organize_by": "{product}/{usage}"}
 USAGE_NAMES = {"hook": "开头", "pain": "痛点", "demo": "演示", "proof": "证明", "scene": "场景", "cta": "行动号召"}
 UNTAGGED_DIR = "_待打标"
