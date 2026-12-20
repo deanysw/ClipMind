@@ -14,7 +14,7 @@ import urllib.request, zipfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 SCHEMA = "clipmind/v1"
 DATA = ".clipmind"
 LEGACY_DATA = (".reelcrew",)          # older libraries keep working in place
@@ -73,6 +73,9 @@ def stop_report(e):
     rep["fix"] = hint(getattr(e, "fix", None)) or "按上面的说明处理后，重新运行同一条命令"
     if getattr(e, "ask", None):
         rep["ask_user"] = e.ask
+    if isinstance(e, LibraryChoice):
+        rep["library_conflict" if e.conflict else "pick_library"] = e.conflict or e.candidates
+        rep["changed"] = "没有改动任何素材库"
     return rep
 
 
@@ -96,6 +99,7 @@ def find_data(root):
 
 
 def remembered_library():
+    """The library `init` remembered last (ClipMind 0.3.1 and older kept only this one)."""
     for d in [CONF_DIR] + LEGACY_CONF:
         f = d / "library.txt"
         if f.is_file():
@@ -103,18 +107,143 @@ def remembered_library():
     return None
 
 
+# ---------- which library this run is about ----------
+# Order: --library for this run > CLIPMIND_LIBRARY / REELCREW_LIBRARY > nearest library above the current folder
+# > the recently used list (only when none of the above, and only if it is unambiguous and reachable).
+# "Last init wins" is never used while you stand inside a library: it sent one project's commands to another.
+
+RECENT = CONF_DIR / "libraries.json"     # libraries this machine has used, newest first
+SOURCE_NAMES = {"arg": "本次命令的 --library 参数", "env": "环境变量", "cwd": "当前文件夹", "recent": "最近使用记录"}
+CONTEXT = {}                             # filled by library_root(): what this run resolved
+CONFIRMED = {"yes": False}               # --confirm-library: the user picked the explicit library on purpose
+
+
+class LibraryChoice(Stop):
+    """No library can be picked safely: the user has to choose or reconnect. Never creates a library."""
+
+    def __init__(self, msg, fix, ask, candidates=None, conflict=None):
+        super().__init__(msg, fix=fix, ask=ask)
+        self.candidates, self.conflict = candidates or [], conflict
+
+
+def _norm(p):
+    return Path(p).expanduser().resolve()
+
+
+def cwd_library():
+    """The nearest library at or above the current folder, or None."""
+    try:
+        here = Path.cwd().resolve()
+    except OSError:
+        return None
+    for d in (here,) + tuple(here.parents):
+        if find_data(d):
+            return d
+    return None
+
+
+def recent_libraries():
+    """Recently used libraries, newest first. Reads ReelCrew's list and the old single library.txt too."""
+    rows, seen = [], set()
+    for f in [RECENT] + [d / "libraries.json" for d in LEGACY_CONF]:
+        try:
+            got = load(f, {"libraries": []}).get("libraries", [])
+        except (OSError, ValueError):
+            got = []
+        for r in got:
+            if isinstance(r, dict) and r.get("path") and r["path"] not in seen:
+                rows.append(r); seen.add(r["path"])
+    old = remembered_library()
+    if old and str(_norm(old)) not in seen:
+        rows.append({"path": str(_norm(old)), "at": ""})
+    return rows
+
+
+def remember_library(root):
+    root = str(_norm(root))
+    rows = [r for r in recent_libraries() if r["path"] != root]
+    rows.insert(0, {"path": root, "at": now()})
+    try:
+        CONF_DIR.mkdir(parents=True, exist_ok=True)
+        save(RECENT, {"libraries": rows[:20]})
+        (CONF_DIR / "library.txt").write_text(root, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _reachable(p):
+    p = Path(p)
+    return p.is_dir() and find_data(p) is not None
+
+
+def library_label(root):
+    """'路径（产品：A、B）' so two libraries can be told apart at a glance."""
+    try:
+        prods = [x for x in products_of(Path(root)) if x != "示例产品"]
+    except OSError:
+        prods = []
+    return f"{root}（产品：{'、'.join(prods) or '还没写'}）"
+
+
 def library_root(arg=None):
-    raw = arg or os.environ.get("CLIPMIND_LIBRARY") or os.environ.get("REELCREW_LIBRARY") or remembered_library()
-    if not raw:
+    """The one library this run reads and writes. Raises Stop / LibraryChoice when unsure; never creates one."""
+    env = os.environ.get("CLIPMIND_LIBRARY") or os.environ.get("REELCREW_LIBRARY")
+    here = cwd_library()
+    if arg or env:
+        source = "arg" if arg else "env"
+        root = _norm(arg or env)
+        if not root.is_dir():
+            raise Stop(f"指定的素材库不存在或未连接：{root}（来自{SOURCE_NAMES[source]}）",
+                       fix="接上移动硬盘或连上 NAS 后重试；路径写错了就改正。不会自动新建空库",
+                       ask="素材所在的硬盘或 NAS 现在连着吗？")
+        if not find_data(root):
+            raise Stop(f"{root} 还没初始化成素材库（来自{SOURCE_NAMES[source]}）",
+                       fix=f"确认是这个文件夹再运行: clipmind.py init \"{root}\"")
+        if here and here != root and not CONFIRMED["yes"]:
+            conflict = {"current": str(here), "current_label": library_label(here),
+                        "chosen": str(root), "chosen_label": library_label(root), "chosen_from": SOURCE_NAMES[source]}
+            raise LibraryChoice(
+                f"你现在在素材库 {library_label(here)} 里，但{SOURCE_NAMES[source]}指向另一个库 {library_label(root)}。"
+                "为了不写错库，这次什么都没改。",
+                fix=("要处理当前文件夹这个库：去掉 --library / 环境变量再运行；"
+                     f"确实要处理另一个库：同一条命令加 --confirm-library，或先 cd \"{root}\""),
+                ask=f"这次要处理哪个库？A. 当前文件夹 {here}  B. {root}", conflict=conflict)
+        CONTEXT.update(library=str(root), source=source)
+        return root
+    if here:
+        CONTEXT.update(library=str(here), source="cwd")
+        return here
+    rows = recent_libraries()
+    if not rows:
         raise Stop("还没有素材库。", fix="运行: clipmind.py init <你的素材文件夹>",
                    ask="你的素材放在哪个文件夹？（移动硬盘、NAS 都可以）")
-    root = Path(raw).expanduser().resolve()
-    if not root.is_dir():
-        raise Stop(f"素材文件夹不存在或未连接: {root}", fix="接上移动硬盘或连上 NAS 后重试；文件夹换了位置就重新 init",
-                   ask="素材所在的硬盘或 NAS 现在连着吗？")
-    if not find_data(root):
-        raise Stop(f"{root} 还没初始化。运行: clipmind.py init \"{root}\"")
+    live = [r for r in rows if _reachable(r["path"])]
+    cands = [{"path": r["path"], "reachable": _reachable(r["path"]),
+              "label": library_label(r["path"]) if _reachable(r["path"]) else f"{r['path']}（现在连不上）"} for r in rows]
+    if not _reachable(rows[0]["path"]):
+        raise LibraryChoice(f"最近用的素材库现在连不上：{rows[0]['path']}。不会换到别的库，也不会新建空库。",
+                            fix=("接上移动硬盘 / 连上 NAS 后重试，原来的进度都在；要换库，"
+                                 "cd 进那个素材文件夹再运行，或加 --library \"<文件夹>\""),
+                            ask="素材所在的硬盘或 NAS 现在连着吗？还是这次要用别的库？", candidates=cands)
+    if len(live) > 1:
+        raise LibraryChoice("这台电脑上有好几个素材库，当前文件夹不在任何一个里面，不能替你猜。",
+                            fix="cd 进要做的那个素材文件夹再运行，或加 --library \"<文件夹>\"",
+                            ask="这次做哪一个？" + "；".join(c["label"] for c in cands if c["reachable"]),
+                            candidates=cands)
+    root = _norm(live[0]["path"])
+    CONTEXT.update(library=str(root), source="recent")
     return root
+
+
+def project_info(root=None):
+    """Which library an output is about: path, products, and how it was picked."""
+    root = Path(root or CONTEXT.get("library") or ".")
+    try:
+        prods = [x for x in products_of(root) if x != "示例产品"]
+    except OSError:
+        prods = []
+    return {"library": str(root), "products": prods,
+            "picked_by": SOURCE_NAMES.get(CONTEXT.get("source"), CONTEXT.get("source"))}
 
 
 def data_dir(root):
@@ -389,8 +518,8 @@ def cmd_init(a):
         save(d / "index.json", {"schema": SCHEMA, "shots": {}, "sources": {}})
     if not (d / "ledger.json").exists():
         save(d / "ledger.json", {"schema": SCHEMA, "uses": []})
-    CONF_DIR.mkdir(parents=True, exist_ok=True)
-    (CONF_DIR / "library.txt").write_text(str(root), encoding="utf-8")
+    remember_library(root)
+    CONTEXT.update(library=str(root), source="arg")
     return {"ok": True, "library": str(root), "data": str(d),
             "next": f"编辑 {d / 'products.md'} 写清你的产品，然后运行 split --all-new"}
 
@@ -403,7 +532,7 @@ def cmd_doctor(a):
         idx = index_of(root)
         shots = idx["shots"].values()
         missing = [rel for rel in idx["sources"] if not (root / rel).is_file()]
-        checks.update(library=str(root), data=data_dir(root).name, products=products_of(root),
+        checks.update(library=str(root), project=project_info(root), data=data_dir(root).name, products=products_of(root),
                       sources=len(idx["sources"]), sources_missing=len(missing),
                       shots_total=len(idx["shots"]),
                       shots_untagged=sum(1 for s in shots if s["status"] == "待打标"),
@@ -428,14 +557,17 @@ def cmd_doctor(a):
 
 
 def walk_videos(root):
-    rendered = set(ledger_of(root).get("renders", []))
+    renders = ledger_of(root).get("renders", [])
+    rendered = set(renders)
+    tails = [str(r).replace("\\", "/") for r in renders]
     shots_dir = config_of(root)["shots_dir"]
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root)
         if any(x.startswith(".") for x in rel.parts) or rel.parts[0] == shots_dir:
             continue  # 隐藏文件夹和 ClipMind 自己导出的镜头库都不是原片
         if p.is_file() and p.suffix.lower() in VIDEO_EXT:
-            if (p.parent / "request.json").exists() or str(p.resolve()) in rendered:
+            if (p.parent / "request.json").exists() or str(p.resolve()) in rendered \
+                    or any(t.endswith("/" + rel.as_posix()) for t in tails):
                 continue  # AI 镜头的需求文件夹、用素材剪出来的成片，都不是原始素材
             yield p, rel.as_posix()
 
@@ -606,12 +738,15 @@ def split_one(root, rel, cfg, threshold, force=False):
                       "status": "待打标", "tags": None, "created": now(), **meta})
     if (p.stat().st_size, p.stat().st_mtime_ns) != before:
         raise Stop("拆条过程中文件被改动，本次作废")
+    used = set(uses_of(root))
     with Lock(root):
         idx = index_of(root)
         for s in shots:
             old = idx["shots"].get(s["id"])
             if old and old["status"] == "已打标":
                 continue  # 重拆不覆盖已经打好的标签
+            if old and s["id"] in used and (old.get("start"), old.get("end")) != (s["start"], s["end"]):
+                continue  # 已经用进成片的镜头，区间不能变，否则查不回成片当时用的是哪一段
             idx["shots"][s["id"]] = s
         idx["sources"][rel] = {"size": before[0], "sha256": digest, "seconds": round(length, 2),
                                "shots": len(shots), "split_at": now(), **meta}
@@ -1123,7 +1258,8 @@ def mcp_call(name, args, library):
 
 
 def cmd_mcp(a):
-    """Serve the library to any MCP client over stdio."""
+    """Serve the library to any MCP client over stdio. The library this server was started for is a deliberate choice."""
+    CONFIRMED["yes"] = True
     def send(obj):
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
         sys.stdout.flush()
@@ -1181,7 +1317,8 @@ def _library_first(argv):
 
 def parser():
     p = argparse.ArgumentParser(prog="clipmind", description="ClipMind - any folder of raw videos -> a searchable shot library")
-    p.add_argument("--library", help="素材库文件夹（默认用 init 记住的那个，或环境变量 CLIPMIND_LIBRARY）")
+    p.add_argument("--library", help="素材库文件夹（默认：当前文件夹所在的库，其次环境变量 CLIPMIND_LIBRARY，再次最近用过的库）")
+    p.add_argument("--confirm-library", action="store_true", help="在一个库里却要处理另一个库时，确认是故意的")
     p.add_argument("--version", action="version", version=VERSION)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("setup", help="自动安装 FFmpeg")
@@ -1224,6 +1361,9 @@ def parser():
 def run(argv):
     """Parse argv and run one command; returns its result dict (raises Stop on user-fixable problems)."""
     p = parser()
+    if "--confirm-library" in argv:
+        argv = [x for x in argv if x != "--confirm-library"]
+        CONFIRMED["yes"] = True
     a = p.parse_args(_library_first(argv))
     if a.cmd == "init":
         a.library = a.library_path or a.library
