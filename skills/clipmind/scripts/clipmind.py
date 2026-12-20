@@ -10,11 +10,11 @@ point another computer (or another AI) at the same folder and it sees the same s
 Run `clipmind.py -h` for commands, `clipmind.py mcp` to serve the library over MCP (stdio).
 """
 import argparse, csv, datetime, hashlib, io, json, math, os, platform, re, shutil, stat, subprocess, sys, tempfile
-import urllib.request, zipfile
+import threading, time, urllib.parse, urllib.request, zipfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 SCHEMA = "clipmind/v1"
 DATA = ".clipmind"
 LEGACY_DATA = (".reelcrew",)          # older libraries keep working in place
@@ -34,7 +34,8 @@ REQUIRED = ["shot_title", "description", "product", "scene", "action", "shot_typ
 BANNED_WORDS = ["可能", "无法确认", "maybe", "possibly"]
 DEFAULT_CONFIG = {"max_uses": 3, "split_max_seconds": 3600, "split_max_shots": 400, "split_threshold": 0.32,
                   "split_max_shot_seconds": 10,
-                  "shots_dir": "镜头库", "export_clips": True, "organize_by": "{product}/{usage}"}
+                  "shots_dir": "镜头库", "export_clips": True, "organize_by": "{product}/{usage}",
+                  "scan_dirs": []}   # 只在这些子文件夹里找新原片（空 = 整个素材库）；素材库放在整个共享盘根目录时用
 USAGE_NAMES = {"hook": "开头", "pain": "痛点", "demo": "演示", "proof": "证明", "scene": "场景", "cta": "行动号召"}
 UNTAGGED_DIR = "_待打标"
 UNUSABLE_DIR = "_不可用"
@@ -171,9 +172,180 @@ def remember_library(root):
         pass
 
 
+def _probe(fn, timeout=10):
+    """Run a file-system check with a time limit: a dropped network share can hang is_dir() for minutes."""
+    box = {}
+    t = threading.Thread(target=lambda: box.update(v=fn()), daemon=True)
+    t.start(); t.join(timeout)
+    return box.get("v", False)
+
+
 def _reachable(p):
     p = Path(p)
-    return p.is_dir() and find_data(p) is not None
+    return bool(_probe(lambda: p.is_dir() and find_data(p) is not None))
+
+
+# ---------- network shares (SMB / NAS): connect once, reconnect by itself ----------
+# Only the address and the user name are saved (~/.config/clipmind/shares.json). Passwords stay in the
+# system's own keychain / credential manager: the first connect shows the system's sign-in window once.
+
+SHARES = CONF_DIR / "shares.json"
+
+
+def parse_share(addr):
+    r"""smb://user@host/share/sub, //host/share/sub or \\host\share\sub -> parts. Never keeps a password."""
+    raw = addr.strip().replace("\\", "/")
+    if raw.lower().startswith("smb://"):
+        u = urllib.parse.urlsplit(raw)
+        host, user, parts = u.hostname, urllib.parse.unquote(u.username or ""), u.path
+        had_password = u.password is not None
+    elif raw.startswith("//"):
+        rest = raw[2:]
+        host, _, parts = rest.partition("/")
+        user, had_password = "", False
+        if "@" in host:
+            user, host = host.rsplit("@", 1)
+            had_password = ":" in user
+            user = user.split(":", 1)[0]
+        parts = "/" + parts
+    else:
+        raise Stop(f"看不懂这个共享盘地址：{addr}",
+                   fix="写成 smb://用户名@服务器地址/共享名 ，或 Windows 的 \\\\服务器地址\\共享名",
+                   ask="共享盘的地址是什么？（问管理员要，或在已经连上的电脑上看）")
+    segs = [urllib.parse.unquote(x) for x in parts.split("/") if x]
+    if not host or not segs:
+        raise Stop(f"共享盘地址缺服务器或共享名：{addr}", fix="写成 smb://用户名@服务器地址/共享名")
+    return {"host": host, "user": user, "share": segs[0], "sub": "/".join(segs[1:]), "had_password": had_password}
+
+
+def share_url(s):
+    user = urllib.parse.quote(s["user"], safe="") + "@" if s.get("user") else ""
+    return f"smb://{user}{s['host']}/{urllib.parse.quote(s['share'], safe='')}"
+
+
+def shares():
+    try:
+        return load(SHARES, {"shares": []}).get("shares", [])
+    except (OSError, ValueError):
+        return []
+
+
+def save_share(entry):
+    rows = [r for r in shares() if not (r["host"] == entry["host"] and r["share"] == entry["share"])]
+    rows.insert(0, entry)
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    save(SHARES, {"shares": rows})
+
+
+def share_mount_point(s):
+    """Where this share is mounted on this computer right now, or None."""
+    if os.name == "nt":
+        unc = Path(f"\\\\{s['host']}\\{s['share']}")
+        return unc if _probe(unc.is_dir) else None
+    try:
+        out = subprocess.run(["mount"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    host, share = s["host"].lower(), s["share"]
+    found = []
+    for line in out.splitlines():
+        m = re.match(r"^//(?:[^@\s]*@)?([^/\s]+)/(.+?) on (.+?) (?:\(|type )", line)
+        if m and m.group(1).lower() == host and urllib.parse.unquote(m.group(2)) == share:
+            found.append(Path(m.group(3)))
+    if found:   # a stuck old mount and a fresh one ("名字-1") can both be listed: prefer the one that answers
+        return next((x for x in found if _probe(x.is_dir, 5)), found[0])
+    gvfs = Path(f"/run/user/{os.getuid()}/gvfs") if hasattr(os, "getuid") else None
+    if gvfs and gvfs.is_dir():
+        for d in gvfs.iterdir():
+            if d.name.lower() == f"smb-share:server={host},share={share.lower()}":
+                return d
+    return None
+
+
+def mount_share(s, wait=60):
+    """Mount the share with the system's own tools (keychain / credential manager fills the password)."""
+    mp = share_mount_point(s)
+    if mp and _probe(mp.is_dir):
+        return mp, False
+    url = share_url(s)
+    system = platform.system()
+    try:
+        if system == "Darwin":
+            subprocess.run(["open", url], timeout=20)
+        elif system == "Windows":
+            subprocess.run(["net", "use", f"\\\\{s['host']}\\{s['share']}"] + ([f"/user:{s['user']}"] if s.get("user") else []),
+                           timeout=120)
+        elif shutil.which("gio"):
+            subprocess.run(["gio", "mount", url], timeout=120)
+        else:
+            raise Stop("这台电脑没有自动连接共享盘的工具。", fix=f"先用系统自己的方式连上 {url}，再运行同一条命令")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Stop(f"连接共享盘时出错：{e}", fix=f"手动连一次 {url}（访达 前往 > 连接服务器 / 资源管理器地址栏），再重试")
+    end = time.time() + wait
+    while time.time() < end:
+        mp = share_mount_point(s)
+        if mp and _probe(mp.is_dir):
+            return mp, True
+        time.sleep(2)
+    raise Stop(f"{wait} 秒内没连上共享盘 {url}。",
+               fix="多半是弹出了登录窗口：输入公司给你的账号密码，勾选「在钥匙串中记住此密码」，然后重跑同一条命令。"
+                   "不在公司网络的话先连 VPN",
+               ask="你现在在公司网络（或 VPN）里吗？共享盘账号密码有了吗？")
+
+
+def reconnect(path):
+    """A saved share holds this library path: mount it again and return where the library is now (or None)."""
+    path = str(path)
+    for s in shares():
+        lib = s.get("library_path")
+        if lib and _norm_str(path) == _norm_str(lib):
+            try:
+                mp, _ = mount_share(s)
+            except Stop:
+                return None
+            new = mp / s.get("sub", "") if s.get("sub") else mp
+            if _reachable(new):
+                s["mount"], s["library_path"] = str(mp), str(new)
+                save_share(s)
+                if str(new) != path:
+                    remember_library(new)
+                return new
+    return None
+
+
+def _norm_str(p):
+    return str(Path(p).expanduser()).rstrip("/\\")
+
+
+def cmd_connect(a):
+    if not a.address:
+        rows = [dict(r, connected=bool(share_mount_point(r))) for r in shares()]
+        return {"ok": True, "shares": rows,
+                "next": "还没有保存的共享盘。运行: clipmind.py connect smb://用户名@服务器/共享名/素材库文件夹" if not rows else
+                        "素材库连不上时 ClipMind 会自己重连这些共享盘"}
+    s = parse_share(a.address)
+    if a.path:
+        s["sub"] = "/".join(x for x in (s["sub"], a.path.strip("/\\")) if x)
+    mp, fresh = mount_share(s)
+    lib = mp / s["sub"] if s["sub"] else mp
+    if not _probe(lib.is_dir):
+        raise Stop(f"共享盘连上了，但里面没有这个文件夹：{s['sub']}", fix="核对文件夹名（区分大小写和空格）",
+                   ask="素材库在共享盘的哪个文件夹？")
+    entry = {"host": s["host"], "user": s["user"], "share": s["share"], "sub": s["sub"], "url": share_url(s),
+             "mount": str(mp), "library_path": str(lib), "at": now()}
+    save_share(entry)
+    out = {"ok": True, "share": entry["url"], "mounted_at": str(mp), "just_connected": fresh, "library": str(lib)}
+    if s["had_password"]:
+        out["note"] = "地址里的密码没有保存，以后由系统钥匙串 / 凭据管理器记住"
+    if find_data(lib):
+        remember_library(lib)
+        CONTEXT.update(library=str(lib), source="arg")
+        out["project"] = project_info(lib)
+        out["next"] = "连好了。以后直接用 ClipMind，断了会自己重连。先跑 doctor 看看"
+    else:
+        out["ok"] = False
+        out["next"] = f"这个文件夹还不是素材库。确认是它再运行: clipmind.py init \"{lib}\""
+    return out
 
 
 def library_label(root):
@@ -192,9 +364,11 @@ def library_root(arg=None):
     if arg or env:
         source = "arg" if arg else "env"
         root = _norm(arg or env)
-        if not root.is_dir():
+        if not _probe(root.is_dir):
+            root = reconnect(root) or root
+        if not _probe(root.is_dir):
             raise Stop(f"指定的素材库不存在或未连接：{root}（来自{SOURCE_NAMES[source]}）",
-                       fix="接上移动硬盘或连上 NAS 后重试；路径写错了就改正。不会自动新建空库",
+                       fix="接上移动硬盘或连上 NAS 后重试（共享盘可以用 connect 保存，以后自动重连）；路径写错了就改正。不会自动新建空库",
                        ask="素材所在的硬盘或 NAS 现在连着吗？")
         if not find_data(root):
             raise Stop(f"{root} 还没初始化成素材库（来自{SOURCE_NAMES[source]}）",
@@ -214,6 +388,10 @@ def library_root(arg=None):
         CONTEXT.update(library=str(here), source="cwd")
         return here
     rows = recent_libraries()
+    if rows and not _reachable(rows[0]["path"]):
+        back = reconnect(rows[0]["path"])
+        if back:
+            rows = recent_libraries()
     if not rows:
         raise Stop("还没有素材库。", fix="运行: clipmind.py init <你的素材文件夹>",
                    ask="你的素材放在哪个文件夹？（移动硬盘、NAS 都可以）")
@@ -560,8 +738,10 @@ def walk_videos(root):
     renders = ledger_of(root).get("renders", [])
     rendered = set(renders)
     tails = [str(r).replace("\\", "/") for r in renders]
-    shots_dir = config_of(root)["shots_dir"]
-    for p in sorted(root.rglob("*")):
+    cfg = config_of(root)
+    shots_dir = cfg["shots_dir"]
+    tops = [root / d for d in cfg.get("scan_dirs") or []] or [root]
+    for p in sorted(x for t in tops if t.is_dir() for x in t.rglob("*")):
         rel = p.relative_to(root)
         if any(x.startswith(".") for x in rel.parts) or rel.parts[0] == shots_dir:
             continue  # 隐藏文件夹和 ClipMind 自己导出的镜头库都不是原片
@@ -1324,6 +1504,9 @@ def parser():
     s = sub.add_parser("setup", help="自动安装 FFmpeg")
     s.add_argument("--portable", action="store_true", help="不用包管理器，直接下载免安装版")
     s = sub.add_parser("init", help="把一个文件夹设为素材库"); s.add_argument("library_path", nargs="?")
+    s = sub.add_parser("connect", help="连上共享盘（SMB / NAS）里的素材库并记住，断了自动重连；不带地址 = 列出已保存的")
+    s.add_argument("address", nargs="?", help="smb://用户名@服务器/共享名[/素材库文件夹]，或 \\\\服务器\\共享名")
+    s.add_argument("--path", help="素材库在共享盘里的子文件夹")
     sub.add_parser("doctor", help="体检")
     s = sub.add_parser("scan", help="找新视频，认回被挪动的，跳过重复的"); s.add_argument("--limit", type=int, default=50)
     s = sub.add_parser("split", help="按画面变化拆镜头"); s.add_argument("paths", nargs="*")

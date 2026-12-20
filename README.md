@@ -71,6 +71,7 @@ cd clipmind && ./install.sh      # 把 Skill 装到 ~/.codex/skills 和/或 ~/.c
 ```text
 clipmind setup                      自动安装 FFmpeg（没有包管理器就下载免安装版，不要管理员权限）
 clipmind init <文件夹>              设为素材库
+clipmind connect smb://用户@服务器/共享名/文件夹   连上共享盘里的素材库并记住，断了自动重连
 clipmind doctor                     体检（环境、产品、镜头数、找不到的原片）
 clipmind scan                       新视频 / 被挪动的（自动认回）/ 重复的
 clipmind auto                       一条命令：找新原片 → 拆镜头 → 导出并归类镜头文件
@@ -129,6 +130,8 @@ clipmind mcp                        以 MCP 服务运行
 
 - 同一时间只允许一个人写（`.clipmind/write.lock`），读不受影响。
 - 放在 NAS 或网盘同步目录里，团队每个人指向同一个文件夹即可。
+- 公司共享盘（SMB）：每人运行一次 `clipmind connect smb://自己的账号@服务器/共享名/素材库文件夹`，第一次用系统窗口输密码并记住。之后共享盘断了，ClipMind 会自己重连，挂载名变了也找得到。ClipMind 只存地址和用户名，不存密码。
+- 素材库设在整个共享盘根目录时，在 `.clipmind/config.json` 的 `scan_dirs` 里写只找新原片的子文件夹，其他文件夹（参考视频、成片）不会被当成素材。
 - 从 ReelCrew 的 `.reelcrew/` 素材库升级：不用迁移，ClipMind 直接认。
 
 ## 路线图
@@ -136,6 +139,7 @@ clipmind mcp                        以 MCP 服务运行
 - [x] 0.1：入库去重、拆镜、打标校验、找镜头、按脚本配镜、用量账本、打包、MCP
 - [x] 0.2：镜头导出成文件，按标签自动归类（规则可改）；`auto` 一条命令处理新素材
 - [x] 0.3：长镜头自动再切、6 帧预览、拍摄设备筛选、哪些拍过/哪些缺（coverage）、没有包管理器也能装 FFmpeg
+- [x] 0.4：连接公司共享盘（SMB / NAS），断了自动重连；只在指定子文件夹里找新原片
 - [ ] 本地语义搜索：意思相近的说法也能搜到，不依赖 AI 助手
 - [ ] 本地网页素材墙：浏览、筛选、预览、人工复核
 - [ ] 镜头低码率预览片段

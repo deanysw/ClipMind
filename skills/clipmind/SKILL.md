@@ -14,6 +14,13 @@ description: ClipMind 素材库。把任意文件夹设为视频素材库，体�
 3. 帮用户把 `<素材文件夹>/.clipmind/products.md` 里的「示例产品」换成他自己的产品：每个产品一个 `## 产品名`，写外观、常见动作、容易混淆的东西。
 4. `python3 clipmind.py doctor`：`ok: true` 就可以开工。接着用 clipmind-ingest 拆镜头、clipmind-tag 打标。
 
+## 素材库在公司共享盘（SMB / NAS）上
+- `clipmind.py connect "smb://用户名@服务器/共享名/素材库文件夹"`：连上共享盘并记住。第一次系统会弹登录窗口，让用户自己输入账号密码并勾选「记住密码」（钥匙串 / 凭据管理器）。**不要替用户输入或保存密码，也不要把密码写进命令。**
+- 记住以后，素材库连不上时任何命令都会先自动重连；重连后挂载点变了（比如 macOS 的「名字-1」）也能找到。
+- `clipmind.py connect`（不带地址）：列出保存过的共享盘和现在是否连着。
+- 报「没连上共享盘」：多半是弹了登录窗口或不在公司网络。请用户输入密码、连 VPN 后重跑同一条命令。
+- 素材库设在整个共享盘根目录时，在 `.clipmind/config.json` 的 `scan_dirs` 写只找新原片的子文件夹（如 `["01_产品素材"]`），避免把参考视频、成片当成素材。
+
 ## 找镜头
 - `clipmind.py find "关键词" [--product 名] [--usage hook|pain|demo|proof|scene|cta] [--limit 10]`
   - `--scene 户外` 按场景、`--device "iPhone 15"` 按拍摄设备（从视频文件自带信息读出，相机没写就没有）筛选。
