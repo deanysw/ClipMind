@@ -89,7 +89,7 @@ clipmind pack <id...> --out x.zip   打包（--from-match match.json / --origina
 clipmind mcp                        以 MCP 服务运行
 ```
 
-所有命令都输出 JSON，方便 AI 和脚本读。素材库位置默认是上次 `init` 的文件夹，也可以用 `--library` 或环境变量 `CLIPMIND_LIBRARY` 指定。
+所有命令都输出 JSON，方便 AI 和脚本读。用哪个素材库：本次命令的 `--library` > 环境变量 `CLIPMIND_LIBRARY` > 当前文件夹所在的库 > 最近用过的库。人在甲库里却指定乙库时，会先停下、列出两边、什么都不改；确认是故意的，加 `--confirm-library`。好几个库都可能、或最近的库连不上时，会请你选或接上，不会新建空库。
 
 ## 接入任何支持 MCP 的 AI 工具
 
